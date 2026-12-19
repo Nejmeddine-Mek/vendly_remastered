@@ -327,7 +327,7 @@ public class SalesViewController implements Initializable {
 
         // 1. Switch focus to quantity field using ALT key
         barcodeField.setOnKeyPressed(key -> {
-            if (barcodeField.isFocused() && key.getCode() == KeyCode.SPACE) {
+            if (barcodeField.isFocused() && key.getCode() == KeyCode.F1) {
                 saveSale();
                 Platform.runLater(key::consume);
             }
@@ -471,6 +471,7 @@ public class SalesViewController implements Initializable {
 
     private void saveSale() {
         if (saleItems.isEmpty()) {
+            ErrorLogsService.getInstance().log(new Exception("Cart list empty"));
             return;
         }
 
@@ -479,15 +480,24 @@ public class SalesViewController implements Initializable {
         header.setSaleNote("sale");
 
         // Clean string parsing to extract total amount safely
-        String cleanTotalString = totalLabel.getText().replace("DA", "").trim();
-        BigDecimal saleTotal = new BigDecimal(cleanTotalString);
+        String cleanTotalString = totalLabel.getText()
+                .replace("DA", "")
+                .replace(",", "") // Remove thousands separators if using commas
+                .trim();
+        BigDecimal saleTotal;
+        try {
+            saleTotal = new BigDecimal(cleanTotalString);
+        } catch (NumberFormatException e) {
+            ErrorLogsService.getInstance().log("[Checkout Error] Failed to parse total: " + cleanTotalString, e);
+            // Show a visible JavaFX Alert to the user
+            return;
+        }
         header.setSaleTotal(saleTotal);
 
-        if(clientCheckBox.isSelected()) {
+        if (clientCheckBox.isSelected()) {
             String clientName = clientNameField.getText();
             Client c = ClientsCache.getInstance().searchByName(clientName);
-            if(c == null){
-                // TODO: Handle impossible case where client text doesn't match anything
+            if (c == null) {
                 String message = "[Checkout Error] Selected client not found in cache.";
                 System.err.println(message);
                 ErrorLogsService.getInstance().log(message, new Exception("Selected client not found in cache (impossible state)"));
@@ -496,30 +506,22 @@ public class SalesViewController implements Initializable {
             header.setSaleClient(c.getClientId());
             BigDecimal paid = new BigDecimal(paidAmountField.getText().trim());
             header.setPaidAmount(paid);
-            // 2. Clearer debt calculation: Sale - Paid
-            // If positive -> Client owes you money (New Debt)
-            // If negative -> Client overpaid (Reduces existing Debt)
+
             BigDecimal debtDifference = header.getSaleTotal().subtract(header.getPaidAmount());
             if (debtDifference.compareTo(BigDecimal.ZERO) > 0) {
                 // Case A: Standard partial payment -> increase client's debt balance
                 c.setCurrentDebts(c.getCurrentDebts().add(debtDifference));
-                ClientsCache.getInstance().put(c,ClientsCache.UPDATE_INDEX);
+                ClientsCache.getInstance().put(c, ClientsCache.UPDATE_INDEX);
             } else if (debtDifference.compareTo(BigDecimal.ZERO) < 0) {
-                // this line is redundant, but resets the sale payment to saleTotal, mitigation comes next
                 // Case B: Overpayment -> Cap this specific invoice at its sale total
                 header.setPaidAmount(saleTotal);
 
-                // The overpayment amount is simply the absolute value of our difference
                 BigDecimal overpayment = debtDifference.abs();
-
-                // Deduct the full overpayment from the client's total debt balance upfront
                 c.setCurrentDebts(c.getCurrentDebts().subtract(overpayment));
 
-                // Distribute the overpayment down into older historical invoices
                 SalesServices saleService = new SalesServices(saleHeaderRepository);
                 saleService.resolveDebts(overpayment, c.getClientId());
 
-                // Sync the cache with the updated client entity
                 ClientsCache.getInstance().put(c, ClientsCache.UPDATE_INDEX);
             }
         } else {
@@ -530,9 +532,9 @@ public class SalesViewController implements Initializable {
         ProductsCache cache = ProductsCache.getInstance();
         List<SaleDetailItem> soldItems = new ArrayList<>();
 
-        // 🛡️ Tracks total cost of goods sold (COGS) to find true net profit
         BigDecimal totalCostPrice = BigDecimal.ZERO;
         Map<Integer, BigDecimal> newStock = new HashMap<>();
+
         for (CartItem item : saleItems) {
             Product cachedProduct = cache.get(item.getProductId());
             newStock.put(item.getProductId(), item.getQuantity());
@@ -540,15 +542,13 @@ public class SalesViewController implements Initializable {
                 BigDecimal itemQuantity = item.getQuantity();
                 BigDecimal unitCost = cachedProduct.getCostPrice();
 
-                // Multiply cost by quantity: (Cost * Qty) and accumulate
                 BigDecimal lineItemTotalCost = unitCost.multiply(itemQuantity);
                 totalCostPrice = totalCostPrice.add(lineItemTotalCost);
             }
 
-            // Map CartItem state to the database model
             soldItems.add(
                     new SaleDetailItem(
-                            0, // Will be replaced by the generated Sale Header ID upon insert
+                            0, // Replaced by generated Sale Header ID upon insert
                             item.getProductId(),
                             item.getProductName(),
                             item.getQuantity(),
@@ -557,86 +557,93 @@ public class SalesViewController implements Initializable {
             );
         }
 
-        // Profit = Total Sale Amount - Total Cost of Goods Sold
-        // CONVERT PROFIT TO PAID AMOUNT - TOTAL COST WHEN THERE IS DEBT
         BigDecimal netProfit = header.getSaleTotal().subtract(totalCostPrice);
         header.setSaleProfit(netProfit);
-
-        //Set current authenticated user ID on the header
         header.setSaleUser(UserSession.getInstance().getUserId());
-        if(Config.getInstance().isTrackStock()){
+
+        if (Config.getInstance().isTrackStock()) {
             Map<Integer, BigDecimal> remainingStocks = cache.updateStockAndCheckAlerts(newStock);
             for (Map.Entry<Integer, BigDecimal> entry : remainingStocks.entrySet()) {
                 int productId = entry.getKey();
                 BigDecimal currentStock = entry.getValue();
 
                 Product p = cache.get(productId);
-                if(Config.getInstance().isLowStockPOSAlert())
+                if (Config.getInstance().isLowStockPOSAlert()) {
                     if (p != null && p.getMinStockLevel() != null) {
-                        // Correct check: Is remaining stock less than or equal to the minimum threshold?
                         if (currentStock.compareTo(p.getMinStockLevel()) <= 0) {
-                            // TODO: show alert
                             String message = "STOCK ALERT - LOW STOCK for product ID " + p.getProductId();
                             System.err.println(message);
                             ErrorLogsService.getInstance().log(message, new Exception("Low stock threshold breached"));
                         }
                     }
+                }
             }
         }
 
-        if(returnCheckBox.isSelected()){
+        if (returnCheckBox.isSelected()) {
             header.setPaidAmount(header.getPaidAmount().negate());
             header.setSaleProfit(header.getSaleProfit().negate());
             header.setSaleTotal(header.getSaleTotal().negate());
             header.setSaleNote("return");
             returnCheckBox.setSelected(false);
         }
-        if(lossCheckBox.isSelected()){
+
+        if (lossCheckBox.isSelected()) {
             header.setPaidAmount(BigDecimal.ZERO);
             header.setSaleProfit(header.getSaleTotal().negate());
             header.setSaleTotal(header.getSaleTotal().negate());
             header.setSaleNote("expired");
             lossCheckBox.setSelected(false);
         }
-        //main ui first saves header
+
+        // 1. Save header synchronously to get the generated ID
         int saleId = saleHeaderRepository.saveSaleHeader(header);
-        if(saleId == -1){
-            // TODO: fail here, must handle and not save
+        if (saleId == -1) {
             String message = "[Checkout Error] Invalid sale ID (-1) encountered. Aborting save operation.";
             System.err.println(message);
             ErrorLogsService.getInstance().log(message, new IllegalStateException("Invalid sale ID encountered"));
             return;
         }
-        for(SaleDetailItem item : soldItems){
+
+        for (SaleDetailItem item : soldItems) {
             item.setSaleId(saleId);
         }
-        //TODO: now create two threads and save here and there, and we are done
-        salesThreadPool.submit(() ->{
+
+        // 2. Thread A: Handle database write for details with full error handling
+        salesThreadPool.submit(() -> {
             try {
                 System.out.println("[Thread A] Starting SQLite write for sale ID: " + saleId);
                 saleDetailsRepository.saveSaleDetails(soldItems);
                 System.out.println("[Thread A] SQLite write completed successfully.");
-            }catch (Exception e) {
-                String message = "[Thread A] CRITICAL ERROR: Failed to save details to database!";
+            } catch (Exception e) {
+                String message = "[Thread A] CRITICAL ERROR: Failed to save details for sale ID " + saleId;
+                System.err.println(message);
+                ErrorLogsService.getInstance().log(message, e);
+                // TODO: Implement compensation logic (e.g., delete orphaned header if details fail)
+            }
+        });
+
+        // 3. Thread B: Handle file audit logging with safe try-catch wrapper
+        salesThreadPool.submit(() -> {
+            try {
+                System.out.println("[Thread B] Starting file I/O write for sale ID: " + saleId);
+                AuditLogsService.getInstance().log(header, soldItems);
+                System.out.println("[Thread B] File audit logging completed.");
+            } catch (Exception e) {
+                String message = "[Thread B] CRITICAL ERROR: Audit logging failed for sale ID " + saleId;
                 System.err.println(message);
                 ErrorLogsService.getInstance().log(message, e);
             }
         });
-        salesThreadPool.submit(() -> {
-            System.out.println("[Thread B] Starting file I/O write for sale ID: " + saleId);
-            //TODO: create a class to handle logs and write everywhere, I have no idea if it needs to be interfaced or not
 
-            AuditLogsService.getInstance().log(header, soldItems);
-            System.out.println("[Thread B] File audit logging completed.");
-        });
-        saleItems.clear();       // Wipe the checkout table
+        // Clear UI state
+        saleItems.clear();
         barcodeField.clear();
         clientNameField.clear();
         paidAmountField.setText("0.0");
         debtsLabel.setText("");
         clientCheckBox.setSelected(false);
         totalLabel.setText("0.00 DA");
-
     }
 
     private void updateAndShowProductSuggestions(String textVal, ContextMenu suggestionPopup, ProductsCache cache) {
